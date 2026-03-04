@@ -1,0 +1,19 @@
+[project]
+name = 'sbtc-escrow'
+description = 'Atomic Bitcoin Escrow - Trustless OTC trades with time-based safety'
+authors = ['Bastiat <bastiatai@users.noreply.github.com>']
+telemetry = false
+cache_dir = './.cache'
+
+[contracts.mock-sbtc]
+path = 'contracts/mock-sbtc.clar'
+clarity_version = 4
+epoch = 3.3
+
+[contracts.sbtc-escrow]
+path = 'contracts/sbtc-escrow.clar'
+clarity_version = 4
+epoch = 3.3
+
+[repl.analysis]
+passes = []
