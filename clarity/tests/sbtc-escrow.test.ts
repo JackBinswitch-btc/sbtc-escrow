@@ -92,6 +92,66 @@ describe("sBTC Escrow Contract", () => {
       );
     });
 
+    it("rejects create-escrow when deadline-blocks is less than 10", () => {
+      const { result } = simnet.callPublicFn(
+        "sbtc-escrow",
+        "create-escrow",
+        [
+          Cl.principal(bob),
+          Cl.uint(SBTC_AMOUNT),
+          Cl.uint(9), // below minimum of 10
+        ],
+        alice
+      );
+
+      expect(result).toBeErr(Cl.uint(108)); // ERR_INVALID_DEADLINE
+    });
+
+    it("rejects create-escrow when deadline-blocks is zero", () => {
+      const { result } = simnet.callPublicFn(
+        "sbtc-escrow",
+        "create-escrow",
+        [
+          Cl.principal(bob),
+          Cl.uint(SBTC_AMOUNT),
+          Cl.uint(0), // zero deadline
+        ],
+        alice
+      );
+
+      expect(result).toBeErr(Cl.uint(108)); // ERR_INVALID_DEADLINE
+    });
+
+    it("rejects create-escrow when sbtc-amount is zero", () => {
+      const { result } = simnet.callPublicFn(
+        "sbtc-escrow",
+        "create-escrow",
+        [
+          Cl.principal(bob),
+          Cl.uint(0), // zero amount
+          Cl.uint(DEADLINE_BLOCKS),
+        ],
+        alice
+      );
+
+      expect(result).toBeErr(Cl.uint(109)); // ERR_INVALID_AMOUNT
+    });
+
+    it("accepts create-escrow when deadline-blocks equals 10 (minimum)", () => {
+      const { result } = simnet.callPublicFn(
+        "sbtc-escrow",
+        "create-escrow",
+        [
+          Cl.principal(bob),
+          Cl.uint(SBTC_AMOUNT),
+          Cl.uint(10), // exactly at minimum
+        ],
+        alice
+      );
+
+      expect(result).toBeOk(Cl.uint(0)); // Should succeed
+    });
+
     it("increments escrow ID for each new escrow", () => {
       const { result: id1 } = simnet.callPublicFn(
         "sbtc-escrow",
