@@ -10,7 +10,6 @@
 (define-constant ERR_ALREADY_COMPLETED (err u104))
 (define-constant ERR_ALREADY_CANCELLED (err u105))
 (define-constant ERR_TRANSFER_FAILED (err u106))
-(define-constant ERR_ALLOWANCE_VIOLATED (err u107))
 (define-constant ERR_INVALID_DEADLINE (err u108))
 (define-constant ERR_INVALID_AMOUNT (err u109))
 
@@ -34,11 +33,6 @@
 
 (define-data-var next-escrow-id uint u0)
 
-;; Helper to get contract's own principal address
-(define-private (get-contract-principal)
-  (as-contract? () tx-sender)
-)
-
 ;; Create new escrow
 ;; Transfers sBTC from initiator to contract, locks until counterparty claims or deadline expires
 (define-public (create-escrow
@@ -46,8 +40,7 @@
     (sbtc-amount uint)
     (deadline-blocks uint))
   (let
-    ((escrow-id (var-get next-escrow-id))
-     (contract-principal (unwrap! (get-contract-principal) ERR_TRANSFER_FAILED)))
+    ((escrow-id (var-get next-escrow-id)))
 
     ;; Validate inputs before any state changes or transfers
     (asserts! (>= deadline-blocks u10) ERR_INVALID_DEADLINE)
@@ -57,7 +50,7 @@
     (try! (contract-call? .mock-sbtc transfer
       sbtc-amount
       tx-sender
-      contract-principal
+      (as-contract tx-sender)
       none))
 
     ;; Create escrow record
@@ -90,14 +83,13 @@
     (asserts! (is-eq tx-sender (get counterparty escrow)) ERR_UNAUTHORIZED)
 
     ;; Transfer sBTC from contract to counterparty
-    ;; Use as-contract? with allowances for Clarity 4
-    (unwrap! (as-contract? ((with-ft .mock-sbtc "sbtc" (get sbtc-amount escrow)))
-               (unwrap! (contract-call? .mock-sbtc transfer
-                          (get sbtc-amount escrow)
-                          tx-sender ;; In as-contract? context, this is the contract
-                          (get counterparty escrow)
-                          none) ERR_TRANSFER_FAILED))
-             ERR_ALLOWANCE_VIOLATED)
+    ;; Inside as-contract, tx-sender becomes the contract principal
+    (try! (as-contract
+      (contract-call? .mock-sbtc transfer
+        (get sbtc-amount escrow)
+        tx-sender
+        (get counterparty escrow)
+        none)))
 
     ;; Update escrow status
     (map-set escrows escrow-id
@@ -123,13 +115,12 @@
     (asserts! (is-eq tx-sender (get initiator escrow)) ERR_UNAUTHORIZED)
 
     ;; Refund sBTC from contract to initiator
-    (unwrap! (as-contract? ((with-ft .mock-sbtc "sbtc" (get sbtc-amount escrow)))
-               (unwrap! (contract-call? .mock-sbtc transfer
-                          (get sbtc-amount escrow)
-                          tx-sender
-                          (get initiator escrow)
-                          none) ERR_TRANSFER_FAILED))
-             ERR_ALLOWANCE_VIOLATED)
+    (try! (as-contract
+      (contract-call? .mock-sbtc transfer
+        (get sbtc-amount escrow)
+        tx-sender
+        (get initiator escrow)
+        none)))
 
     ;; Update escrow status
     (map-set escrows escrow-id
@@ -154,13 +145,12 @@
       ERR_UNAUTHORIZED)
 
     ;; Refund sBTC from contract to initiator
-    (unwrap! (as-contract? ((with-ft .mock-sbtc "sbtc" (get sbtc-amount escrow)))
-               (unwrap! (contract-call? .mock-sbtc transfer
-                          (get sbtc-amount escrow)
-                          tx-sender
-                          (get initiator escrow)
-                          none) ERR_TRANSFER_FAILED))
-             ERR_ALLOWANCE_VIOLATED)
+    (try! (as-contract
+      (contract-call? .mock-sbtc transfer
+        (get sbtc-amount escrow)
+        tx-sender
+        (get initiator escrow)
+        none)))
 
     ;; Update escrow status
     (map-set escrows escrow-id
