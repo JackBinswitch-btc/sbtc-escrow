@@ -10,9 +10,10 @@
 (define-constant ERR_ALREADY_COMPLETED (err u104))
 (define-constant ERR_ALREADY_CANCELLED (err u105))
 (define-constant ERR_TRANSFER_FAILED (err u106))
-(define-constant ERR_ALLOWANCE_VIOLATED (err u107))
 (define-constant ERR_INVALID_DEADLINE (err u108))
 (define-constant ERR_INVALID_AMOUNT (err u109))
+(define-constant ERR_CANCEL_ALREADY_REQUESTED (err u110))
+(define-constant ERR_CANCEL_NOT_REQUESTED (err u111))
 
 ;; Escrow states
 (define-constant STATUS_PENDING u0)
@@ -32,12 +33,13 @@
   }
 )
 
-(define-data-var next-escrow-id uint u0)
-
-;; Helper to get contract's own principal address
-(define-private (get-contract-principal)
-  (as-contract? () tx-sender)
+;; Track cancel requests per escrow — both parties must request before cancel executes
+(define-map cancel-requests
+  { escrow-id: uint, requester: principal }
+  bool
 )
+
+(define-data-var next-escrow-id uint u0)
 
 ;; Create new escrow
 ;; Transfers sBTC from initiator to contract, locks until counterparty claims or deadline expires
@@ -46,8 +48,7 @@
     (sbtc-amount uint)
     (deadline-blocks uint))
   (let
-    ((escrow-id (var-get next-escrow-id))
-     (contract-principal (unwrap! (get-contract-principal) ERR_TRANSFER_FAILED)))
+    ((escrow-id (var-get next-escrow-id)))
 
     ;; Validate inputs before any state changes or transfers
     (asserts! (>= deadline-blocks u10) ERR_INVALID_DEADLINE)
@@ -57,7 +58,7 @@
     (try! (contract-call? .mock-sbtc transfer
       sbtc-amount
       tx-sender
-      contract-principal
+      (as-contract tx-sender)
       none))
 
     ;; Create escrow record
@@ -90,14 +91,12 @@
     (asserts! (is-eq tx-sender (get counterparty escrow)) ERR_UNAUTHORIZED)
 
     ;; Transfer sBTC from contract to counterparty
-    ;; Use as-contract? with allowances for Clarity 4
-    (unwrap! (as-contract? ((with-ft .mock-sbtc "sbtc" (get sbtc-amount escrow)))
-               (unwrap! (contract-call? .mock-sbtc transfer
-                          (get sbtc-amount escrow)
-                          tx-sender ;; In as-contract? context, this is the contract
-                          (get counterparty escrow)
-                          none) ERR_TRANSFER_FAILED))
-             ERR_ALLOWANCE_VIOLATED)
+    ;; as-contract switches tx-sender to the contract principal for the inner call
+    (try! (as-contract (contract-call? .mock-sbtc transfer
+            (get sbtc-amount escrow)
+            tx-sender
+            (get counterparty escrow)
+            none)))
 
     ;; Update escrow status
     (map-set escrows escrow-id
@@ -123,13 +122,11 @@
     (asserts! (is-eq tx-sender (get initiator escrow)) ERR_UNAUTHORIZED)
 
     ;; Refund sBTC from contract to initiator
-    (unwrap! (as-contract? ((with-ft .mock-sbtc "sbtc" (get sbtc-amount escrow)))
-               (unwrap! (contract-call? .mock-sbtc transfer
-                          (get sbtc-amount escrow)
-                          tx-sender
-                          (get initiator escrow)
-                          none) ERR_TRANSFER_FAILED))
-             ERR_ALLOWANCE_VIOLATED)
+    (try! (as-contract (contract-call? .mock-sbtc transfer
+            (get sbtc-amount escrow)
+            tx-sender
+            (get initiator escrow)
+            none)))
 
     ;; Update escrow status
     (map-set escrows escrow-id
@@ -139,34 +136,56 @@
   )
 )
 
-;; Mutual cancellation (either party can initiate, refunds initiator)
-;; Allows both parties to agree to cancel before the deadline
-(define-public (mutual-cancel (escrow-id uint))
+;; Request mutual cancellation
+;; Both the initiator and counterparty must call this before the escrow is cancelled.
+;; When the second party calls, the escrow is automatically cancelled and funds refunded.
+(define-public (request-cancel (escrow-id uint))
   (let
-    ((escrow (unwrap! (map-get? escrows escrow-id) ERR_NOT_FOUND)))
+    ((escrow (unwrap! (map-get? escrows escrow-id) ERR_NOT_FOUND))
+     (caller tx-sender)
+     (initiator (get initiator escrow))
+     (counterparty (get counterparty escrow))
+     (other-party (if (is-eq caller initiator) counterparty initiator)))
 
     ;; Verify escrow is pending
     (asserts! (is-eq (get status escrow) STATUS_PENDING) ERR_ALREADY_CANCELLED)
 
-    ;; Only initiator or counterparty can cancel
-    (asserts! (or (is-eq tx-sender (get initiator escrow))
-                  (is-eq tx-sender (get counterparty escrow)))
+    ;; Only initiator or counterparty can request cancellation
+    (asserts! (or (is-eq caller initiator)
+                  (is-eq caller counterparty))
       ERR_UNAUTHORIZED)
 
-    ;; Refund sBTC from contract to initiator
-    (unwrap! (as-contract? ((with-ft .mock-sbtc "sbtc" (get sbtc-amount escrow)))
-               (unwrap! (contract-call? .mock-sbtc transfer
-                          (get sbtc-amount escrow)
-                          tx-sender
-                          (get initiator escrow)
-                          none) ERR_TRANSFER_FAILED))
-             ERR_ALLOWANCE_VIOLATED)
+    ;; Caller must not have already requested
+    (asserts! (not (default-to false (map-get? cancel-requests { escrow-id: escrow-id, requester: caller })))
+      ERR_CANCEL_ALREADY_REQUESTED)
 
-    ;; Update escrow status
-    (map-set escrows escrow-id
-      (merge escrow {status: STATUS_CANCELLED}))
+    ;; Record this party's cancel request
+    (map-set cancel-requests { escrow-id: escrow-id, requester: caller } true)
 
-    (ok true)
+    ;; Check if the other party has already requested cancellation
+    (if (default-to false (map-get? cancel-requests { escrow-id: escrow-id, requester: other-party }))
+      ;; Both parties agree — execute the cancellation
+      (begin
+        ;; Refund sBTC from contract to initiator
+        (try! (as-contract (contract-call? .mock-sbtc transfer
+                (get sbtc-amount escrow)
+                tx-sender
+                initiator
+                none)))
+
+        ;; Update escrow status
+        (map-set escrows escrow-id
+          (merge escrow {status: STATUS_CANCELLED}))
+
+        ;; Clean up cancel requests
+        (map-delete cancel-requests { escrow-id: escrow-id, requester: caller })
+        (map-delete cancel-requests { escrow-id: escrow-id, requester: other-party })
+
+        (ok true)
+      )
+      ;; Only one party so far — record request and wait
+      (ok false)
+    )
   )
 )
 
@@ -174,6 +193,10 @@
 
 (define-read-only (get-escrow (escrow-id uint))
   (map-get? escrows escrow-id)
+)
+
+(define-read-only (get-cancel-request (escrow-id uint) (requester principal))
+  (default-to false (map-get? cancel-requests { escrow-id: escrow-id, requester: requester }))
 )
 
 (define-read-only (is-expired (escrow-id uint))
