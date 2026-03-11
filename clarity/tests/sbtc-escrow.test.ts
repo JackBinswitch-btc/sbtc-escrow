@@ -29,7 +29,7 @@ describe("sBTC Escrow Contract", () => {
           Cl.principal(bob),
           Cl.uint(SBTC_AMOUNT),
           Cl.uint(DEADLINE_BLOCKS),
-          
+
         ],
         alice
       );
@@ -71,7 +71,7 @@ describe("sBTC Escrow Contract", () => {
           Cl.principal(bob),
           Cl.uint(SBTC_AMOUNT),
           Cl.uint(DEADLINE_BLOCKS),
-          
+
         ],
         alice
       );
@@ -160,7 +160,7 @@ describe("sBTC Escrow Contract", () => {
           Cl.principal(bob),
           Cl.uint(SBTC_AMOUNT),
           Cl.uint(DEADLINE_BLOCKS),
-          
+
         ],
         alice
       );
@@ -172,7 +172,7 @@ describe("sBTC Escrow Contract", () => {
           Cl.principal(bob),
           Cl.uint(SBTC_AMOUNT),
           Cl.uint(DEADLINE_BLOCKS),
-          
+
         ],
         alice
       );
@@ -192,7 +192,7 @@ describe("sBTC Escrow Contract", () => {
           Cl.principal(bob),
           Cl.uint(SBTC_AMOUNT),
           Cl.uint(DEADLINE_BLOCKS),
-          
+
         ],
         alice
       );
@@ -301,7 +301,7 @@ describe("sBTC Escrow Contract", () => {
           Cl.principal(bob),
           Cl.uint(SBTC_AMOUNT),
           Cl.uint(DEADLINE_BLOCKS),
-          
+
         ],
         alice
       );
@@ -400,7 +400,10 @@ describe("sBTC Escrow Contract", () => {
     });
   });
 
-  describe("mutual-cancel", () => {
+  // Issue #4 fix: mutual cancellation now requires two-step consent.
+  // propose-cancel records the first party's intent; confirm-cancel executes
+  // only when the OTHER party confirms, ensuring both parties must consent.
+  describe("two-step mutual cancel (propose-cancel + confirm-cancel)", () => {
     beforeEach(() => {
       // Create an escrow
       simnet.callPublicFn(
@@ -410,35 +413,91 @@ describe("sBTC Escrow Contract", () => {
           Cl.principal(bob),
           Cl.uint(SBTC_AMOUNT),
           Cl.uint(DEADLINE_BLOCKS),
-          
+
         ],
         alice
       );
     });
 
-    it("allows initiator to cancel with mutual agreement", () => {
+    it("initiator can propose cancel", () => {
       const { result } = simnet.callPublicFn(
         "sbtc-escrow",
-        "mutual-cancel",
+        "propose-cancel",
         [Cl.uint(0)],
         alice
       );
-
       expect(result).toBeOk(Cl.bool(true));
     });
 
-    it("allows counterparty to cancel with mutual agreement", () => {
+    it("counterparty can propose cancel", () => {
       const { result } = simnet.callPublicFn(
         "sbtc-escrow",
-        "mutual-cancel",
+        "propose-cancel",
         [Cl.uint(0)],
         bob
       );
-
       expect(result).toBeOk(Cl.bool(true));
     });
 
-    it("refunds sBTC to initiator on mutual cancel", () => {
+    it("rejects propose-cancel by unauthorized user", () => {
+      const charlie = accounts.get("wallet_3")!;
+      const { result } = simnet.callPublicFn(
+        "sbtc-escrow",
+        "propose-cancel",
+        [Cl.uint(0)],
+        charlie
+      );
+      expect(result).toBeErr(Cl.uint(100)); // ERR_UNAUTHORIZED
+    });
+
+    it("rejects confirm-cancel when no proposal exists", () => {
+      const { result } = simnet.callPublicFn(
+        "sbtc-escrow",
+        "confirm-cancel",
+        [Cl.uint(0)],
+        bob
+      );
+      expect(result).toBeErr(Cl.uint(110)); // ERR_CANCEL_NOT_PROPOSED
+    });
+
+    it("rejects confirm-cancel by the same party who proposed", () => {
+      // Alice proposes
+      simnet.callPublicFn(
+        "sbtc-escrow",
+        "propose-cancel",
+        [Cl.uint(0)],
+        alice
+      );
+      // Alice tries to confirm her own proposal — must fail
+      const { result } = simnet.callPublicFn(
+        "sbtc-escrow",
+        "confirm-cancel",
+        [Cl.uint(0)],
+        alice
+      );
+      expect(result).toBeErr(Cl.uint(100)); // ERR_UNAUTHORIZED
+    });
+
+    it("rejects confirm-cancel by unauthorized third party", () => {
+      const charlie = accounts.get("wallet_3")!;
+      // Alice proposes
+      simnet.callPublicFn(
+        "sbtc-escrow",
+        "propose-cancel",
+        [Cl.uint(0)],
+        alice
+      );
+      // Charlie (not a party) tries to confirm — must fail
+      const { result } = simnet.callPublicFn(
+        "sbtc-escrow",
+        "confirm-cancel",
+        [Cl.uint(0)],
+        charlie
+      );
+      expect(result).toBeErr(Cl.uint(100)); // ERR_UNAUTHORIZED
+    });
+
+    it("completes mutual cancel when both parties consent (initiator proposes, counterparty confirms)", () => {
       const aliceBalanceBefore = simnet.callReadOnlyFn(
         "mock-sbtc",
         "get-balance",
@@ -446,39 +505,114 @@ describe("sBTC Escrow Contract", () => {
         alice
       );
 
+      // Step 1: Alice (initiator) proposes cancel
       simnet.callPublicFn(
         "sbtc-escrow",
-        "mutual-cancel",
+        "propose-cancel",
+        [Cl.uint(0)],
+        alice
+      );
+
+      // Step 2: Bob (counterparty) confirms
+      const { result } = simnet.callPublicFn(
+        "sbtc-escrow",
+        "confirm-cancel",
         [Cl.uint(0)],
         bob
       );
 
+      expect(result).toBeOk(Cl.bool(true));
+
+      // Alice should be refunded
       const aliceBalanceAfter = simnet.callReadOnlyFn(
         "mock-sbtc",
         "get-balance",
         [Cl.principal(alice)],
         alice
       );
-
       const beforeAmount = aliceBalanceBefore.result as any;
       const afterAmount = aliceBalanceAfter.result as any;
-
       expect(Number(afterAmount.value)).toBe(
         Number(beforeAmount.value) + SBTC_AMOUNT
       );
     });
 
-    it("rejects cancellation by unauthorized user", () => {
-      const charlie = accounts.get("wallet_3")!;
-
-      const { result } = simnet.callPublicFn(
-        "sbtc-escrow",
-        "mutual-cancel",
-        [Cl.uint(0)],
-        charlie
+    it("completes mutual cancel when both parties consent (counterparty proposes, initiator confirms)", () => {
+      const aliceBalanceBefore = simnet.callReadOnlyFn(
+        "mock-sbtc",
+        "get-balance",
+        [Cl.principal(alice)],
+        alice
       );
 
-      expect(result).toBeErr(Cl.uint(100)); // ERR_UNAUTHORIZED
+      // Step 1: Bob (counterparty) proposes cancel
+      simnet.callPublicFn(
+        "sbtc-escrow",
+        "propose-cancel",
+        [Cl.uint(0)],
+        bob
+      );
+
+      // Step 2: Alice (initiator) confirms
+      const { result } = simnet.callPublicFn(
+        "sbtc-escrow",
+        "confirm-cancel",
+        [Cl.uint(0)],
+        alice
+      );
+
+      expect(result).toBeOk(Cl.bool(true));
+
+      // Alice should be refunded
+      const aliceBalanceAfter = simnet.callReadOnlyFn(
+        "mock-sbtc",
+        "get-balance",
+        [Cl.principal(alice)],
+        alice
+      );
+      const beforeAmount = aliceBalanceBefore.result as any;
+      const afterAmount = aliceBalanceAfter.result as any;
+      expect(Number(afterAmount.value)).toBe(
+        Number(beforeAmount.value) + SBTC_AMOUNT
+      );
+    });
+
+    it("escrow status is CANCELLED after successful mutual cancel", () => {
+      simnet.callPublicFn("sbtc-escrow", "propose-cancel", [Cl.uint(0)], alice);
+      simnet.callPublicFn("sbtc-escrow", "confirm-cancel", [Cl.uint(0)], bob);
+
+      const escrow = simnet.callReadOnlyFn(
+        "sbtc-escrow",
+        "get-escrow",
+        [Cl.uint(0)],
+        alice
+      );
+
+      expect(escrow.result).toBeSome(
+        Cl.tuple({
+          initiator: Cl.principal(alice),
+          counterparty: Cl.principal(bob),
+          "sbtc-amount": Cl.uint(SBTC_AMOUNT),
+          deadline: Cl.uint(simnet.blockHeight + DEADLINE_BLOCKS - 2),
+          status: Cl.uint(2), // STATUS_CANCELLED
+          "created-at": Cl.uint(simnet.blockHeight - 2),
+        })
+      );
+    });
+
+    it("cancel proposal is cleared after successful confirm-cancel", () => {
+      simnet.callPublicFn("sbtc-escrow", "propose-cancel", [Cl.uint(0)], alice);
+      simnet.callPublicFn("sbtc-escrow", "confirm-cancel", [Cl.uint(0)], bob);
+
+      const proposal = simnet.callReadOnlyFn(
+        "sbtc-escrow",
+        "get-cancel-proposal",
+        [Cl.uint(0)],
+        alice
+      );
+
+      // Proposal map entry should be deleted
+      expect(proposal.result).toBeNone();
     });
   });
 
@@ -491,7 +625,7 @@ describe("sBTC Escrow Contract", () => {
           Cl.principal(bob),
           Cl.uint(SBTC_AMOUNT),
           Cl.uint(DEADLINE_BLOCKS),
-          
+
         ],
         alice
       );
