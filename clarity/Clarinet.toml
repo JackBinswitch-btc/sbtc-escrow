@@ -7,13 +7,13 @@ cache_dir = './.cache'
 
 [contracts.mock-sbtc]
 path = 'contracts/mock-sbtc.clar'
-clarity_version = 4
-epoch = 3.3
+clarity_version = 3
+epoch = "latest"
 
 [contracts.sbtc-escrow]
 path = 'contracts/sbtc-escrow.clar'
-clarity_version = 4
-epoch = 3.3
+clarity_version = 3
+epoch = "latest"
 
 [repl.analysis]
 passes = []
