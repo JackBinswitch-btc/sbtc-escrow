@@ -12,6 +12,7 @@
 (define-constant ERR_TRANSFER_FAILED (err u106))
 (define-constant ERR_INVALID_DEADLINE (err u108))
 (define-constant ERR_INVALID_AMOUNT (err u109))
+(define-constant ERR_CANCEL_NOT_PROPOSED (err u110))
 
 ;; Escrow states
 (define-constant STATUS_PENDING u0)
@@ -31,6 +32,13 @@
   }
 )
 
+;; Two-step mutual cancellation: tracks which party has proposed a cancel.
+;; The first party calls propose-cancel; the second party calls confirm-cancel.
+(define-map cancel-proposals
+  uint ;; escrow-id
+  principal ;; the party who proposed the cancel
+)
+
 (define-data-var next-escrow-id uint u0)
 
 ;; Create new escrow
@@ -40,17 +48,21 @@
     (sbtc-amount uint)
     (deadline-blocks uint))
   (let
-    ((escrow-id (var-get next-escrow-id)))
+    ((escrow-id (var-get next-escrow-id))
+     ;; Capture contract address outside as-contract so recipient is unambiguous
+     (contract-address (as-contract tx-sender)))
 
     ;; Validate inputs before any state changes or transfers
     (asserts! (>= deadline-blocks u10) ERR_INVALID_DEADLINE)
     (asserts! (> sbtc-amount u0) ERR_INVALID_AMOUNT)
 
-    ;; Transfer sBTC from initiator to contract
+    ;; Transfer sBTC from initiator to contract.
+    ;; tx-sender here is the initiator (the external caller).
+    ;; contract-address is the escrow contract principal, which will hold the tokens.
     (try! (contract-call? .mock-sbtc transfer
       sbtc-amount
       tx-sender
-      (as-contract tx-sender)
+      contract-address
       none))
 
     ;; Create escrow record
@@ -74,21 +86,25 @@
 ;; Only the counterparty can call this to receive the sBTC
 (define-public (complete-escrow (escrow-id uint))
   (let
-    ((escrow (unwrap! (map-get? escrows escrow-id) ERR_NOT_FOUND)))
+    ((escrow (unwrap! (map-get? escrows escrow-id) ERR_NOT_FOUND))
+     ;; Capture recipient before entering as-contract, where tx-sender changes
+     (recipient (get counterparty escrow)))
 
     ;; Verify escrow is pending
     (asserts! (is-eq (get status escrow) STATUS_PENDING) ERR_ALREADY_COMPLETED)
 
     ;; Only counterparty can complete (releases funds to them)
-    (asserts! (is-eq tx-sender (get counterparty escrow)) ERR_UNAUTHORIZED)
+    (asserts! (is-eq tx-sender recipient) ERR_UNAUTHORIZED)
 
-    ;; Transfer sBTC from contract to counterparty
-    ;; Inside as-contract, tx-sender becomes the contract principal
+    ;; Transfer sBTC from contract to counterparty.
+    ;; as-contract sets tx-sender to the contract principal, authorising the transfer
+    ;; from the contract's custody. recipient is bound above and unaffected by
+    ;; the context switch.
     (try! (as-contract
       (contract-call? .mock-sbtc transfer
         (get sbtc-amount escrow)
         tx-sender
-        (get counterparty escrow)
+        recipient
         none)))
 
     ;; Update escrow status
@@ -103,7 +119,9 @@
 ;; Only the initiator can call this, and only after the deadline has passed
 (define-public (cancel-expired-escrow (escrow-id uint))
   (let
-    ((escrow (unwrap! (map-get? escrows escrow-id) ERR_NOT_FOUND)))
+    ((escrow (unwrap! (map-get? escrows escrow-id) ERR_NOT_FOUND))
+     ;; Capture refund recipient before entering as-contract
+     (refund-to (get initiator escrow)))
 
     ;; Verify escrow is pending
     (asserts! (is-eq (get status escrow) STATUS_PENDING) ERR_ALREADY_CANCELLED)
@@ -112,14 +130,16 @@
     (asserts! (>= stacks-block-height (get deadline escrow)) ERR_NOT_EXPIRED)
 
     ;; Verify caller is initiator
-    (asserts! (is-eq tx-sender (get initiator escrow)) ERR_UNAUTHORIZED)
+    (asserts! (is-eq tx-sender refund-to) ERR_UNAUTHORIZED)
 
-    ;; Refund sBTC from contract to initiator
+    ;; Refund sBTC from contract to initiator.
+    ;; as-contract sets tx-sender to the contract principal, authorising the transfer
+    ;; from the contract's custody. refund-to is bound above and unaffected.
     (try! (as-contract
       (contract-call? .mock-sbtc transfer
         (get sbtc-amount escrow)
         tx-sender
-        (get initiator escrow)
+        refund-to
         none)))
 
     ;; Update escrow status
@@ -130,27 +150,62 @@
   )
 )
 
-;; Mutual cancellation (either party can initiate, refunds initiator)
-;; Allows both parties to agree to cancel before the deadline
-(define-public (mutual-cancel (escrow-id uint))
+;; Propose mutual cancellation (first step of two-step cancel)
+;; Either the initiator or counterparty may call this.
+;; Stores the proposal; the OTHER party must call confirm-cancel to execute.
+;; Fixes issue #4: mutual-cancel previously allowed either party to cancel alone.
+(define-public (propose-cancel (escrow-id uint))
   (let
     ((escrow (unwrap! (map-get? escrows escrow-id) ERR_NOT_FOUND)))
 
     ;; Verify escrow is pending
     (asserts! (is-eq (get status escrow) STATUS_PENDING) ERR_ALREADY_CANCELLED)
 
-    ;; Only initiator or counterparty can cancel
+    ;; Only initiator or counterparty may propose
     (asserts! (or (is-eq tx-sender (get initiator escrow))
                   (is-eq tx-sender (get counterparty escrow)))
       ERR_UNAUTHORIZED)
 
-    ;; Refund sBTC from contract to initiator
+    ;; Record this party's proposal (overwrites if called again by same or other party)
+    (map-set cancel-proposals escrow-id tx-sender)
+
+    (ok true)
+  )
+)
+
+;; Confirm mutual cancellation (second step of two-step cancel)
+;; Must be called by the party who did NOT call propose-cancel.
+;; Only when BOTH parties have consented does the refund execute.
+(define-public (confirm-cancel (escrow-id uint))
+  (let
+    ((escrow (unwrap! (map-get? escrows escrow-id) ERR_NOT_FOUND))
+     (proposer (unwrap! (map-get? cancel-proposals escrow-id) ERR_CANCEL_NOT_PROPOSED))
+     ;; Capture refund recipient before entering as-contract
+     (refund-to (get initiator escrow)))
+
+    ;; Verify escrow is pending
+    (asserts! (is-eq (get status escrow) STATUS_PENDING) ERR_ALREADY_CANCELLED)
+
+    ;; Caller must be a party to the escrow
+    (asserts! (or (is-eq tx-sender (get initiator escrow))
+                  (is-eq tx-sender (get counterparty escrow)))
+      ERR_UNAUTHORIZED)
+
+    ;; Caller must be the OTHER party (not the one who proposed)
+    (asserts! (not (is-eq tx-sender proposer)) ERR_UNAUTHORIZED)
+
+    ;; Both parties have now consented — refund sBTC to initiator.
+    ;; as-contract sets tx-sender to the contract principal, authorising the transfer
+    ;; from the contract's custody. refund-to is bound above and unaffected.
     (try! (as-contract
       (contract-call? .mock-sbtc transfer
         (get sbtc-amount escrow)
         tx-sender
-        (get initiator escrow)
+        refund-to
         none)))
+
+    ;; Clean up the proposal record
+    (map-delete cancel-proposals escrow-id)
 
     ;; Update escrow status
     (map-set escrows escrow-id
@@ -164,6 +219,10 @@
 
 (define-read-only (get-escrow (escrow-id uint))
   (map-get? escrows escrow-id)
+)
+
+(define-read-only (get-cancel-proposal (escrow-id uint))
+  (map-get? cancel-proposals escrow-id)
 )
 
 (define-read-only (is-expired (escrow-id uint))
