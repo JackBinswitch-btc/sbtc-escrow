@@ -3,6 +3,15 @@
 ;;
 ;; sBTC SUPERPOWER: Time-locked refunds with counterparty claims
 ;; Bitcoin scripts lack complex conditional paths - this requires Clarity
+;;
+;; CUSTODY MODEL:
+;; - On create-escrow:  initiator transfers sBTC TO the contract address.
+;;   get-contract-principal returns (as-contract tx-sender), which is the
+;;   contract's own principal. Funds are held at this address.
+;; - On complete/cancel: the contract transfers sBTC FROM itself TO the recipient.
+;;   Inside as-contract, tx-sender becomes the contract principal (the custodian).
+;;   Passing tx-sender as the sender argument inside as-contract is correct
+;;   because the contract holds the escrowed balance and is the authorized sender.
 
 (define-constant ERR_UNAUTHORIZED (err u100))
 (define-constant ERR_NOT_FOUND (err u102))
@@ -33,6 +42,13 @@
 
 (define-data-var next-escrow-id uint u0)
 
+;; Returns the contract's own principal address.
+;; Used as the deposit destination in create-escrow so funds are held
+;; by the contract (the custodian) rather than any individual user.
+(define-private (get-contract-principal)
+  (as-contract tx-sender)
+)
+
 ;; Create new escrow
 ;; Transfers sBTC from initiator to contract, locks until counterparty claims or deadline expires
 (define-public (create-escrow
@@ -40,17 +56,19 @@
     (sbtc-amount uint)
     (deadline-blocks uint))
   (let
-    ((escrow-id (var-get next-escrow-id)))
+    ((escrow-id (var-get next-escrow-id))
+     (contract-principal (get-contract-principal)))
 
     ;; Validate inputs before any state changes or transfers
     (asserts! (>= deadline-blocks u10) ERR_INVALID_DEADLINE)
     (asserts! (> sbtc-amount u0) ERR_INVALID_AMOUNT)
 
-    ;; Transfer sBTC from initiator to contract
+    ;; Transfer sBTC from initiator (tx-sender = caller) to this contract.
+    ;; contract-principal is this contract's address; it acts as the custodian.
     (try! (contract-call? .mock-sbtc transfer
       sbtc-amount
       tx-sender
-      (as-contract tx-sender)
+      contract-principal
       none))
 
     ;; Create escrow record
@@ -82,8 +100,9 @@
     ;; Only counterparty can complete (releases funds to them)
     (asserts! (is-eq tx-sender (get counterparty escrow)) ERR_UNAUTHORIZED)
 
-    ;; Transfer sBTC from contract to counterparty
-    ;; Inside as-contract, tx-sender becomes the contract principal
+    ;; Transfer sBTC from contract to counterparty.
+    ;; Inside as-contract, tx-sender becomes the contract principal.
+    ;; The contract holds the escrowed funds, so tx-sender is the correct sender.
     (try! (as-contract
       (contract-call? .mock-sbtc transfer
         (get sbtc-amount escrow)
@@ -114,7 +133,9 @@
     ;; Verify caller is initiator
     (asserts! (is-eq tx-sender (get initiator escrow)) ERR_UNAUTHORIZED)
 
-    ;; Refund sBTC from contract to initiator
+    ;; Refund sBTC from contract to initiator.
+    ;; Inside as-contract, tx-sender becomes the contract principal.
+    ;; The contract holds the escrowed funds, so tx-sender is the correct sender.
     (try! (as-contract
       (contract-call? .mock-sbtc transfer
         (get sbtc-amount escrow)
@@ -144,7 +165,9 @@
                   (is-eq tx-sender (get counterparty escrow)))
       ERR_UNAUTHORIZED)
 
-    ;; Refund sBTC from contract to initiator
+    ;; Refund sBTC from contract to initiator.
+    ;; Inside as-contract, tx-sender becomes the contract principal.
+    ;; The contract holds the escrowed funds, so tx-sender is the correct sender.
     (try! (as-contract
       (contract-call? .mock-sbtc transfer
         (get sbtc-amount escrow)
